@@ -83,21 +83,39 @@ index fb12ee2..dc2eee2 100644
              yn(m->m_output->parsedEDID.hdrMetadata.has_value()),
              yn(m->m_output->parsedEDID.chromaticityCoords.has_value()),
 diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
-index 7775fca..e9b5498 100644
+index 7775fca..182d44a 100644
 --- a/src/output/Monitor.cpp
 +++ b/src/output/Monitor.cpp
-@@ -798,6 +798,10 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+@@ -67,6 +67,7 @@
+ #include <ranges>
+ #include <vector>
+ #include <algorithm>
++#include <utility>
+ 
+ using namespace Hyprutils::String;
+ using namespace Hyprutils::Utils;
+@@ -798,6 +799,10 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
      const auto OLDTRANSFORMEDSIZE = m_transformedSize;
      bool       success            = false;
  
 +    // Test candidate modes at their own dimensions, not the previous plane size.
-+    m_supersampleHw     = false;
-+    m_supersampleActive = false;
++    const bool WAS_SUPERSAMPLE_HW     = std::exchange(m_supersampleHw, false);
++    const bool WAS_SUPERSAMPLE_ACTIVE = std::exchange(m_supersampleActive, false);
 +
      // Needed in case we are switching from a custom modeline to a standard mode
      m_customDrmMode = {};
      m_currentMode   = nullptr;
-@@ -919,7 +923,8 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+@@ -906,6 +911,9 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+     }
+ 
+     if (!success) {
++        // The previous buffer dimensions and scale remain live until a retry succeeds.
++        m_supersampleHw     = WAS_SUPERSAMPLE_HW;
++        m_supersampleActive = WAS_SUPERSAMPLE_ACTIVE;
+         m_activeMonitorRule = std::move(pMonitorRule);
+         LOG(Log::ERR, "Monitor {} has NO FALLBACK MODES, and an INVALID one was requested: {:X0}@{:.2f}Hz", m_name, RULE->m_resolution, RULE->m_refreshRate);
+         scheduleModeRetry();
+@@ -919,7 +927,8 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
      m_vrrActive = m_output->state->state().adaptiveSync // disabled here, will be tested in CConfigManager::ensureVRR()
          || m_createdByUser;                             // wayland backend doesn't allow for disabling adaptive_sync
  
@@ -107,7 +125,7 @@ index 7775fca..e9b5498 100644
  
      m_output->state->setMaxBpc(RULE->m_enable10bit ? 10 : 8);
  
-@@ -996,6 +1001,27 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+@@ -996,6 +1005,27 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
          }
      }
  
@@ -135,7 +153,7 @@ index 7775fca..e9b5498 100644
      m_output->scheduleFrame();
  
      if (!m_state.commit())
-@@ -1906,7 +1932,7 @@ uint16_t CMonitor::isDSBlocked(bool full) {
+@@ -1906,7 +1936,7 @@ uint16_t CMonitor::isDSBlocked(bool full) {
  
      // Fast reject for the hot render path; full=true callers still collect
      // the remaining blockers for hyprctl/debug output below.
@@ -144,7 +162,7 @@ index 7775fca..e9b5498 100644
          reasons |= DS_BLOCK_CANDIDATE;
          if (!full)
              return reasons;
-@@ -2200,7 +2226,7 @@ bool CMonitor::shouldUseSoftwareCursors() {
+@@ -2200,7 +2230,7 @@ bool CMonitor::shouldUseSoftwareCursors() {
      static auto PNOHW      = CConfigValue<Config::INTEGER>("cursor:no_hardware_cursors");
      static auto PINVISIBLE = CConfigValue<Config::INTEGER>("cursor:invisible");
  
@@ -153,7 +171,7 @@ index 7775fca..e9b5498 100644
          return true;
  
      if (*PINVISIBLE != 0)
-@@ -2589,7 +2615,7 @@ void CMonitorState::ensureBufferPresent() {
+@@ -2589,7 +2619,7 @@ void CMonitorState::ensureBufferPresent() {
          return;
      }
  
@@ -162,7 +180,7 @@ index 7775fca..e9b5498 100644
          if (const auto params = STATE.buffer->dmabuf(); params.success && params.format == m_owner->m_drmFormat)
              return;
      }
-@@ -2637,14 +2663,15 @@ bool CMonitorState::updateSwapchain() {
+@@ -2637,14 +2667,15 @@ bool CMonitorState::updateSwapchain() {
          return true;
      }
  
