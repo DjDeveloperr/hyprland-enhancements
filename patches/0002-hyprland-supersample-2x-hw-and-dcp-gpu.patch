@@ -21,15 +21,15 @@ index 0cbe9fd..b82dd28 100644
              continue;
  
 diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
-index deabc8a..c57447d 100644
+index deabc8a..f81ef33 100644
 --- a/src/config/values/ConfigValues.cpp
 +++ b/src/config/values/ConfigValues.cpp
 @@ -685,6 +685,10 @@ std::vector<SP<IValue>> Values::getConfigValues() {
          MS<Int>("render:non_shader_cm_interop", "non_shader_cm interaction with ctm proto (hyprsunset and similar).", 2,
                  {.min = 0, .max = 2, .map = OptionMap{{"disable", 0}, {"enable", 1}, {"auto", 2}}}),
          MS<Int>("render:fp16_sdr_tf", "Internal workbuffer transfer function for fp16 in SDR mode", 0, {.min = 0, .max = 1, .map = OptionMap{{"monitor", 0}, {"linear", 1}}}),
-+        MS<Int>("render:supersample_2x", "Render fractional outputs at 2x and downsample via the DRM plane or two GPU passes.", 0,
-+                {.min = 0, .max = 2, .map = OptionMap{{"disable", 0}, {"auto", 1}, {"gpu", 2}}}),
++        MS<Int>("render:supersample_2x", "Render fractional outputs at 2x. Hardware-only mode keeps normal scaling if the DRM plane cannot downsample.", 0,
++                {.min = 0, .max = 3, .map = OptionMap{{"disable", 0}, {"auto", 1}, {"gpu", 2}, {"hardware", 3}}}),
 +        MS<Int>("render:supersample_filter", "Reconstruction filter for GPU supersampling.", 0,
 +                {.min = 0, .max = 2, .map = OptionMap{{"catmull", 0}, {"lanczos2", 1}, {"mitchell", 2}}}),
          MS<Int>("render:not_shown_fifo_lock",
@@ -83,7 +83,7 @@ index fb12ee2..dc2eee2 100644
              yn(m->m_output->parsedEDID.hdrMetadata.has_value()),
              yn(m->m_output->parsedEDID.chromaticityCoords.has_value()),
 diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
-index 7775fca..e9b5498 100644
+index 7775fca..870b696 100644
 --- a/src/output/Monitor.cpp
 +++ b/src/output/Monitor.cpp
 @@ -798,6 +798,10 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
@@ -107,7 +107,7 @@ index 7775fca..e9b5498 100644
  
      m_output->state->setMaxBpc(RULE->m_enable10bit ? 10 : 8);
  
-@@ -996,6 +1001,27 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+@@ -996,10 +1001,50 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
          }
      }
  
@@ -115,6 +115,15 @@ index 7775fca..e9b5498 100644
 +    m_supersampleConfig      = *PSUPERSAMPLE;
 +    const auto BACKEND       = m_output->getBackend()->type();
 +    const bool DRM           = BACKEND == Aquamarine::AQ_BACKEND_DRM;
++    const bool HARDWARE_ONLY = m_supersampleConfig == 3;
++    const auto NORMAL_SCALE  = m_scale;
++    const auto restoreNormalScaling = [this, NORMAL_SCALE]() {
++        m_supersampleHw     = false;
++        m_supersampleActive = false;
++        m_pixelSize         = m_physicalSize;
++        m_scale             = NORMAL_SCALE;
++        LOG(Log::WARN, "Monitor {}: hardware supersampling rejected, preserving normal fractional scaling", m_name);
++    };
 +    // Explicit GPU mode also works in a nested Wayland session for testing without a modeset.
 +    if (m_supersampleConfig && (DRM || (m_supersampleConfig == 2 && BACKEND == Aquamarine::AQ_BACKEND_WAYLAND)) &&
 +        RULE->m_mirrorOf.empty() && m_scale > 1.01 && m_scale < 1.99) {
@@ -123,19 +132,34 @@ index 7775fca..e9b5498 100644
 +            m_supersampleActive = true;
 +            m_pixelSize         = RENDER_SIZE;
 +            m_scale             = 2.F;
-+            m_supersampleHw     = DRM && m_supersampleConfig == 1;
++            m_supersampleHw     = DRM && m_supersampleConfig != 2;
 +            if (m_supersampleHw && !m_state.test()) {
 +                // commit() reconfigures the swapchain and replaces the rejected test buffer.
-+                m_supersampleHw = false;
++                if (HARDWARE_ONLY)
++                    restoreNormalScaling();
++                else
++                    m_supersampleHw = false;
 +            }
-+            LOG(Log::INFO, "Monitor {}: {} supersampling ({:X0} -> {:X0})", m_name, m_supersampleHw ? "hw-kms" : "gpu-2pass", m_pixelSize, m_physicalSize);
 +        }
 +    }
 +
      m_output->scheduleFrame();
  
-     if (!m_state.commit())
-@@ -1906,7 +1932,7 @@ uint16_t CMonitor::isDSBlocked(bool full) {
+-    if (!m_state.commit())
++    bool committed = m_state.commit();
++    if (!committed && HARDWARE_ONLY && m_supersampleHw) {
++        // A successful TEST_ONLY request does not guarantee a successful real modeset.
++        restoreNormalScaling();
++        committed = m_state.commit();
++    }
++    if (!committed)
+         LOG(Log::ERR, "Couldn't commit output named {}", m_name);
++    else if (m_supersampleActive)
++        LOG(Log::INFO, "Monitor {}: {} supersampling ({:X0} -> {:X0})", m_name, m_supersampleHw ? "hw-kms" : "gpu-2pass", m_pixelSize, m_physicalSize);
+ 
+     Vector2D xfmd     = m_transform % 2 == 1 ? Vector2D{m_pixelSize.y, m_pixelSize.x} : m_pixelSize;
+     m_size            = (xfmd / m_scale).round();
+@@ -1906,7 +1951,7 @@ uint16_t CMonitor::isDSBlocked(bool full) {
  
      // Fast reject for the hot render path; full=true callers still collect
      // the remaining blockers for hyprctl/debug output below.
@@ -144,7 +168,7 @@ index 7775fca..e9b5498 100644
          reasons |= DS_BLOCK_CANDIDATE;
          if (!full)
              return reasons;
-@@ -2200,7 +2226,7 @@ bool CMonitor::shouldUseSoftwareCursors() {
+@@ -2200,7 +2245,7 @@ bool CMonitor::shouldUseSoftwareCursors() {
      static auto PNOHW      = CConfigValue<Config::INTEGER>("cursor:no_hardware_cursors");
      static auto PINVISIBLE = CConfigValue<Config::INTEGER>("cursor:invisible");
  
@@ -153,7 +177,7 @@ index 7775fca..e9b5498 100644
          return true;
  
      if (*PINVISIBLE != 0)
-@@ -2589,7 +2615,7 @@ void CMonitorState::ensureBufferPresent() {
+@@ -2589,7 +2634,7 @@ void CMonitorState::ensureBufferPresent() {
          return;
      }
  
@@ -162,7 +186,7 @@ index 7775fca..e9b5498 100644
          if (const auto params = STATE.buffer->dmabuf(); params.success && params.format == m_owner->m_drmFormat)
              return;
      }
-@@ -2637,14 +2663,15 @@ bool CMonitorState::updateSwapchain() {
+@@ -2637,14 +2682,15 @@ bool CMonitorState::updateSwapchain() {
          return true;
      }
  

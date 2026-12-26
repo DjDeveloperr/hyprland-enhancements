@@ -21,7 +21,7 @@ Apply the patches to the tags below and build Hyprland against the patched Aquam
 ```lua
 hl.config({
     render = {
-        supersample_2x = 1,      -- 0 off (default), 1 auto on DRM, 2 force GPU
+        supersample_2x = 3,      -- 0 off (default), 1 auto on DRM, 2 force GPU, 3 hardware only
         supersample_filter = 0,  -- 0 Catmull-Rom, 1 Lanczos 2, 2 Mitchell
     },
 })
@@ -34,6 +34,8 @@ supersample: gpu-2pass (5760x3240 -> 3840x2160)
 ```
 
 or `hw-kms (...)` when hardware KMS plane scaling is active.
+
+Use `3` to request hardware scaling without the two-pass GPU fallback. If the DRM test or modeset fails, Hyprland restores the original output size and fractional scale. `hyprctl -j monitors | jq '.[] | {name, supersample}'` should show `hw-kms` when the plane scales the framebuffer or `none` when normal scaling is in use. A nested session cannot test the DRM plane. Hardware scaling still requires rendering the larger framebuffer.
 
 ## Compare in a window
 
