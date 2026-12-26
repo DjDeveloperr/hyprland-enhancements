@@ -220,7 +220,7 @@ index f987135..4571ed8 100644
      m_window->setBox(wb);
  
 diff --git a/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp b/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp
-index b1960c8..8881a73 100644
+index b1960c8..e086748 100644
 --- a/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp
 +++ b/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp
 @@ -1,6 +1,7 @@
@@ -231,7 +231,7 @@ index b1960c8..8881a73 100644
  #include "../../state/WorkspaceState.hpp"
  #include "../../state/workspace/Resolver.hpp"
  #include "../../desktop/state/FocusState.hpp"
-@@ -10,10 +11,80 @@
+@@ -10,10 +11,90 @@
  #include "../../layout/algorithm/Algorithm.hpp"
  #include "../../managers/fullscreen/FullscreenController.hpp"
  
@@ -261,6 +261,16 @@ index b1960c8..8881a73 100644
 +    auto        target   = resolver->getWorkspaceTargetFromString(*PSWIPEUSER ? (left ? "r-1" : "r+1") : (left ? "m-1" : "m+1"), monitor);
 +    if (!target.valid())
 +        return {};
++
++    // r+1 can name an uncreated workspace. Allow gaps, but not a new rightmost workspace.
++    if (*PSWIPEUSER && !left && !*PSWIPENEW) {
++        const auto TARGET_ID = std::get_if<Workspace::SWorkspaceNumberedID>(&*target.id);
++        if (TARGET_ID && std::ranges::none_of(State::Workspace::state()->workspaces(), [&](const auto& ref) {
++                const auto ws = ref.lock();
++                return ws->m_monitor == monitor && ws->type() == Workspace::eWorkspaceType::NORMAL && ws->numberedID() >= TARGET_ID->value;
++            }))
++            return {};
++    }
 +
 +    bool atEdge = sameWorkspaceIdentity(target, origin);
 +    if (!*PSWIPEUSER && !atEdge) {
@@ -312,7 +322,7 @@ index b1960c8..8881a73 100644
  bool CUnifiedWorkspaceSwipeGesture::isGestureInProgress() {
      return !!m_workspaceBegin;
  }
-@@ -28,6 +99,7 @@ bool CUnifiedWorkspaceSwipeGesture::validOrigin() const {
+@@ -28,6 +109,7 @@ bool CUnifiedWorkspaceSwipeGesture::validOrigin() const {
  }
  
  void CUnifiedWorkspaceSwipeGesture::resetListeners() {
@@ -320,7 +330,7 @@ index b1960c8..8881a73 100644
      m_listeners.monitorDisconnect.reset();
      m_listeners.monitorDestroy.reset();
      m_listeners.workspaceMonitorChanged.reset();
-@@ -88,19 +160,6 @@ void CUnifiedWorkspaceSwipeGesture::restore(const SParticipant& participant) {
+@@ -88,19 +170,6 @@ void CUnifiedWorkspaceSwipeGesture::restore(const SParticipant& participant) {
      WORKSPACE->updateWindowDecos();
  }
  
@@ -340,7 +350,7 @@ index b1960c8..8881a73 100644
  void CUnifiedWorkspaceSwipeGesture::finishParticipants(PHLWORKSPACE animatedNeighbor) {
      for (const auto& participant : m_participants) {
          const auto WORKSPACE = participant.workspace.lock();
-@@ -148,15 +207,21 @@ void CUnifiedWorkspaceSwipeGesture::reset() {
+@@ -148,15 +217,21 @@ void CUnifiedWorkspaceSwipeGesture::reset() {
      resetListeners();
      m_workspaceBegin.reset();
      m_monitor.reset();
@@ -367,7 +377,7 @@ index b1960c8..8881a73 100644
      for (const auto& participant : m_participants) {
          restore(participant);
          if (const auto WORKSPACE = participant.workspace.lock())
-@@ -183,18 +248,18 @@ bool CUnifiedWorkspaceSwipeGesture::begin(PHLMONITOR monitor) {
+@@ -183,18 +258,18 @@ bool CUnifiedWorkspaceSwipeGesture::begin(PHLMONITOR monitor) {
  
      LOG(Log::DEBUG, "CUnifiedWorkspaceSwipeGesture::begin: Starting a swipe from {}", PWORKSPACE->displayName());
  
@@ -393,7 +403,7 @@ index b1960c8..8881a73 100644
      m_listeners.monitorDisconnect       = MONITOR->m_events.disconnect.listen([this] { cancel(); });
      m_listeners.monitorDestroy          = MONITOR->m_events.destroy.listen([this] { cancel(); });
      m_listeners.workspaceMonitorChanged = PWORKSPACE->m_events.monitorChanged.listen(VALIDATE);
-@@ -211,6 +276,70 @@ bool CUnifiedWorkspaceSwipeGesture::begin(PHLMONITOR monitor) {
+@@ -211,6 +286,70 @@ bool CUnifiedWorkspaceSwipeGesture::begin(PHLMONITOR monitor) {
      return true;
  }
  
@@ -464,7 +474,7 @@ index b1960c8..8881a73 100644
  void CUnifiedWorkspaceSwipeGesture::update(double delta) {
      if (!isGestureInProgress())
          return;
-@@ -219,135 +348,47 @@ void CUnifiedWorkspaceSwipeGesture::update(double delta) {
+@@ -219,135 +358,47 @@ void CUnifiedWorkspaceSwipeGesture::update(double delta) {
          return;
      }
  
@@ -631,7 +641,7 @@ index b1960c8..8881a73 100644
      }
  }
  
-@@ -368,150 +409,96 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
+@@ -368,150 +419,96 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
      const auto  MONITOR      = m_monitor.lock();
      const auto  OWNS_SESSION = [this, SESSION, &ORIGIN, &MONITOR] { return m_sessionID == SESSION && m_workspaceBegin == ORIGIN && m_monitor == MONITOR; };
  
