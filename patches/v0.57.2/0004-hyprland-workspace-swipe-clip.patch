@@ -1,0 +1,202 @@
+diff --git i/src/render/OpenGL.cpp w/src/render/OpenGL.cpp
+index 7c9ba39..3f608e0 100644
+--- i/src/render/OpenGL.cpp
++++ w/src/render/OpenGL.cpp
+@@ -1128,6 +1128,26 @@ bool CHyprOpenGLImpl::blendEnabled() const {
+     return m_blend;
+ }
+ 
++namespace {
++bool          g_wsClipActive = false;
++CBox          g_wsClipBox    = {};
++PHLMONITORREF g_wsClipMonitor;
++} // namespace
++
++namespace Render {
++void setWorkspaceSwipeClip(bool enable, const CBox& box, PHLMONITOR monitor) {
++    if (enable) {
++        g_wsClipActive  = true;
++        g_wsClipBox     = box;
++        g_wsClipMonitor = monitor;
++    } else {
++        g_wsClipActive = false;
++        g_wsClipBox    = {};
++        g_wsClipMonitor.reset();
++    }
++}
++} // namespace Render
++
+ void CHyprOpenGLImpl::disableScissor() {
+     setCapStatus(GL_SCISSOR_TEST, false);
+ }
+@@ -1136,11 +1156,41 @@ void CHyprOpenGLImpl::scissor(CRenderContext& ctx, const CBox& originalBox, bool
+     auto& m_renderData = ctx.m_data;
+     RASSERT(m_renderData.pMonitor, "Tried to scissor without begin()!");
+ 
++    CBox effectiveBox = originalBox;
++    if (g_wsClipActive && !ctx.m_renderingSnapshot) {
++        auto curMon  = m_renderData.pMonitor.lock();
++        auto clipMon = g_wsClipMonitor.lock();
++        if (curMon && clipMon && curMon == clipMon &&
++            m_renderData.projectionType == Render::RPT_MONITOR &&
++            m_renderData.currentFB == m_renderData.mainFB) {
++
++            CBox clip = g_wsClipBox;
++            if (!transform && curMon->m_transform != WL_OUTPUT_TRANSFORM_NORMAL) {
++                clip.transform(
++                    Math::wlTransformToHyprutils(Math::invertTransform(curMon->m_transform)),
++                    curMon->m_pixelSize.x,
++                    curMon->m_pixelSize.y);
++            }
++
++            const double ix0 = std::max(effectiveBox.x, clip.x);
++            const double iy0 = std::max(effectiveBox.y, clip.y);
++            const double ix1 = std::min(effectiveBox.x + effectiveBox.w, clip.x + clip.w);
++            const double iy1 = std::min(effectiveBox.y + effectiveBox.h, clip.y + clip.h);
++
++            effectiveBox = CBox{
++                ix0,
++                iy0,
++                std::max(0.0, ix1 - ix0),
++                std::max(0.0, iy1 - iy0),
++            };
++        }
++    }
++
+     // only call glScissor if the box has changed
+     static CBox m_lastScissorBox = {};
+ 
+     if (transform) {
+-        CBox       box = originalBox;
++        CBox       box = effectiveBox;
+         const auto TR  = Math::wlTransformToHyprutils(Math::invertTransform(m_renderData.pMonitor->m_transform));
+         box.transform(TR, m_renderData.pMonitor->m_transformedSize.x, m_renderData.pMonitor->m_transformedSize.y);
+ 
+@@ -1153,9 +1203,9 @@ void CHyprOpenGLImpl::scissor(CRenderContext& ctx, const CBox& originalBox, bool
+         return;
+     }
+ 
+-    if (originalBox != m_lastScissorBox) {
+-        GLCALL(glScissor(originalBox.x, originalBox.y, originalBox.width, originalBox.height));
+-        m_lastScissorBox = originalBox;
++    if (effectiveBox != m_lastScissorBox) {
++        GLCALL(glScissor(effectiveBox.x, effectiveBox.y, effectiveBox.width, effectiveBox.height));
++        m_lastScissorBox = effectiveBox;
+     }
+ 
+     setCapStatus(GL_SCISSOR_TEST, true);
+diff --git i/src/render/Renderer.cpp w/src/render/Renderer.cpp
+index 6708bcb..c123fd2 100644
+--- i/src/render/Renderer.cpp
++++ w/src/render/Renderer.cpp
+@@ -617,8 +617,94 @@ static bool shouldRenderPopup(WP<Desktop::View::CPopup> popup, bool workspaceSce
+                              });
+ }
+ 
++namespace Render {
++void setWorkspaceSwipeClip(bool enable, const CBox& box, PHLMONITOR monitor);
++} // namespace Render
++
++namespace {
++class CWorkspaceSwipeClipPassElement : public IPassElement {
++  public:
++    CWorkspaceSwipeClipPassElement(bool enable, const CBox& clipBoxPx, PHLMONITOR monitor) :
++        m_enable(enable), m_clipBoxPx(clipBoxPx), m_monitor(monitor) {}
++
++    ~CWorkspaceSwipeClipPassElement() override = default;
++
++    std::vector<UP<IPassElement>> draw(Render::CRenderContext&) override {
++        Render::setWorkspaceSwipeClip(m_enable, m_clipBoxPx, m_monitor.lock());
++        return {};
++    }
++
++    bool needsLiveBlur(Render::CRenderContext&) override { return false; }
++    bool needsPrecomputeBlur(Render::CRenderContext&) override { return false; }
++    bool undiscardable(Render::CRenderContext&) override { return true; }
++    bool disableSimplification(Render::CRenderContext&) override { return true; }
++
++    const char*      passName() override { return "CWorkspaceSwipeClipPassElement"; }
++    ePassElementType type() override { return EK_CUSTOM; }
++
++  private:
++    bool          m_enable = false;
++    CBox          m_clipBoxPx;
++    PHLMONITORREF m_monitor;
++};
++
++struct SWorkspaceSwipeClipGuard {
++    Render::CRenderContext& ctx;
++    PHLMONITOR              monitor;
++    bool                    active = false;
++
++    ~SWorkspaceSwipeClipGuard() {
++        if (active)
++            Render::IHyprRenderer::addPassElement(ctx, makeUnique<CWorkspaceSwipeClipPassElement>(false, CBox{}, monitor));
++    }
++};
++} // namespace
++
+ void IHyprRenderer::renderWindow(CRenderContext& ctx, PHLWINDOW pWindow, PHLMONITOR pMonitor, const SWindowRenderPresentation& presentation, const Time::steady_tp& time,
+                                  bool decorate, eRenderPassMode mode, bool ignorePosition, bool standalone) {
++    SWorkspaceSwipeClipGuard wsClipGuard{ctx, pMonitor, false};
++
++    if (pWindow && pMonitor && !ignorePosition && !standalone && !ctx.m_renderingSnapshot &&
++        !(pWindow->m_state & Desktop::View::WINDOW_STATE_PINNED)) {
++        auto ws = pWindow->m_workspace;
++        if (ws && ws->type() != Workspace::eWorkspaceType::SPECIAL) {
++            Vector2D wsOff = presentation.workspaceOffset;
++            if (std::abs(wsOff.x) <= 0.5 && std::abs(wsOff.y) <= 0.5)
++                wsOff = ws->m_renderOffset->value();
++
++            if (std::abs(wsOff.x) > 0.5 || std::abs(wsOff.y) > 0.5) {
++                CBox localWinBox = pWindow->getFullWindowBoundingBox();
++                localWinBox.translate(-pMonitor->m_position);
++
++                constexpr double kShadowMargin = 32.0;
++                const double     monW          = pMonitor->m_size.x;
++                const double     monH          = pMonitor->m_size.y;
++
++                const bool completelyOffscreen = (localWinBox.x + localWinBox.w <= -kShadowMargin) ||
++                                                 (localWinBox.x >= monW + kShadowMargin) ||
++                                                 (localWinBox.y + localWinBox.h <= -kShadowMargin) ||
++                                                 (localWinBox.y >= monH + kShadowMargin);
++                if (completelyOffscreen)
++                    return;
++
++                const double scale = static_cast<double>(pMonitor->m_scale);
++                const double pxW   = pMonitor->m_pixelSize.x;
++                const double pxH   = pMonitor->m_pixelSize.y;
++
++                const double x0 = std::clamp(std::floor(wsOff.x * scale), 0.0, pxW);
++                const double y0 = std::clamp(std::floor(wsOff.y * scale), 0.0, pxH);
++                const double x1 = std::clamp(std::ceil((wsOff.x + monW) * scale), 0.0, pxW);
++                const double y1 = std::clamp(std::ceil((wsOff.y + monH) * scale), 0.0, pxH);
++
++                if (x1 <= x0 || y1 <= y0)
++                    return;
++
++                CBox clipBoxPx{x0, y0, x1 - x0, y1 - y0};
++                addPassElement(ctx, makeUnique<CWorkspaceSwipeClipPassElement>(true, clipBoxPx, pMonitor));
++                wsClipGuard.active = true;
++            }
++        }
++    }
+     if (!ctx.shouldRenderContent(pWindow->m_ruleApplicator->noScreenShare().valueOrDefault()))
+         return;
+ 
+@@ -1416,6 +1502,7 @@ void IHyprRenderer::renderAllClientsForWorkspace(CRenderContext& ctx, PHLMONITOR
+     if (mode != eSceneMode::MONITOR)
+         renderFadeouts(ctx, pMonitor, Desktop::FADEOUT_PLANE_WINDOW_PINNED, pWorkspace, mode);
+ 
++    Render::setWorkspaceSwipeClip(false, CBox{}, nullptr);
+     Event::bus()->m_events.render.stage.emit({RENDER_POST_WINDOWS, pMonitor, ctx});
+ 
+     if (!sceneIncludesShell(mode)) {
+@@ -2504,6 +2591,7 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+             pMonitor->m_forceFullFrames = 0;
+     }
+ 
++    Render::setWorkspaceSwipeClip(false, CBox{}, nullptr);
+     Event::bus()->m_events.render.stage.emit({RENDER_BEGIN, pMonitor, ctx});
+ 
+     bool renderCursor = true;
