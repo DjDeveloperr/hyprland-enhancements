@@ -1,0 +1,596 @@
+diff --git a/src/config/shared/monitor/MonitorRuleManager.cpp b/src/config/shared/monitor/MonitorRuleManager.cpp
+index dcb08f6..0ba058f 100644
+--- a/src/config/shared/monitor/MonitorRuleManager.cpp
++++ b/src/config/shared/monitor/MonitorRuleManager.cpp
+@@ -1,5 +1,6 @@
+ #include "MonitorRuleManager.hpp"
+ 
++#include "../../ConfigValue.hpp"
+ #include "../../../debug/log/Logger.hpp"
+ #include "../../../protocols/OutputManagement.hpp"
+ #include "../../../output/Monitor.hpp"
+@@ -155,6 +156,10 @@ void CMonitorRuleManager::ensureMonitorStatus() {
+ 
+         auto cmp = rule.compare(m->m_activeMonitorRule);
+ 
++        static auto PSUPERSAMPLE = CConfigValue<Config::INTEGER>("render:supersample_2x");
++        if (m->m_supersampleConfig != *PSUPERSAMPLE)
++            cmp = COMPARISON_NO_MATCH;
++
+         if (!mustApplySoft && cmp == COMPARISON_FULL_MATCH)
+             continue;
+ 
+diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
+index 0d40015..8ac06b4 100644
+--- a/src/config/values/ConfigValues.cpp
++++ b/src/config/values/ConfigValues.cpp
+@@ -690,6 +690,10 @@ std::vector<SP<IValue>> Values::getConfigValues() {
+         MS<Int>("render:non_shader_cm_interop", "non_shader_cm interaction with ctm proto (hyprsunset and similar).", 2,
+                 {.min = 0, .max = 2, .map = OptionMap{{"disable", 0}, {"enable", 1}, {"auto", 2}}}),
+         MS<Int>("render:fp16_sdr_tf", "Internal workbuffer transfer function for fp16 in SDR mode", 0, {.min = 0, .max = 1, .map = OptionMap{{"monitor", 0}, {"linear", 1}}}),
++        MS<Int>("render:supersample_2x", "Render fractional-scaled DRM monitors at 2x Retina and downscale via hardware KMS plane scaler (auto) or 2-pass DCP-like GPU shader.", 0,
++                {.min = 0, .max = 2, .map = OptionMap{{"disable", 0}, {"auto", 1}, {"gpu", 2}}}),
++        MS<Int>("render:supersample_filter", "Filter kernel for GPU supersample downscale fallback (0=catmull, 1=lanczos2, 2=mitchell).", 0,
++                {.min = 0, .max = 2, .map = OptionMap{{"catmull", 0}, {"lanczos2", 1}, {"mitchell", 2}}}),
+         MS<Int>("render:not_shown_fifo_lock",
+                 "Control fifo locking for not shown surfaces. always - use fifo lock for any surface, ignore_unfocused - ignore render_unfocused windows, never - skip locking "
+                 "invisible surfaces",
+diff --git a/src/ipc/s1/Commands.cpp b/src/ipc/s1/Commands.cpp
+index e35a8a0..4c2c0f1 100644
+--- a/src/ipc/s1/Commands.cpp
++++ b/src/ipc/s1/Commands.cpp
+@@ -334,7 +334,7 @@ std::string CCommandFormatter::getMonitorData(PHLMONITOR m, eHyprCtlOutputFormat
+             "{:x}\n\tdirectScanoutBlockedBy: {}\n\tdisabled: "
+             "{}\n\tcurrentFormat: {}\n\tmirrorOf: "
+             "{}\n\tavailableModes: {}\n\tcolorManagementPreset: {}\n\tsdrBrightness: {}\n\tsdrSaturation: {}\n\tsdrMinLuminance: {}\n\tsdrMaxLuminance: "
+-            "{}\n\thardwareCursorsInUse: {}\n\thardwareDetails:\n\t\tbackend: {}\n\t\thdr: {}\n\t\tchroma: {}\n\t\tbt2020: {}\n\t\tvrrCapable: {}\n\n",
++            "{}\n\thardwareCursorsInUse: {}\n\tsupersample: {}\n\thardwareDetails:\n\t\tbackend: {}\n\t\thdr: {}\n\t\tchroma: {}\n\t\tbt2020: {}\n\t\tvrrCapable: {}\n\n",
+             m->m_name,
+             m->m_id,
+             sc<int>(m->m_pixelSize.x),
+@@ -369,6 +369,9 @@ std::string CCommandFormatter::getMonitorData(PHLMONITOR m, eHyprCtlOutputFormat
+             m->m_mirrorOf ? std::format("{}", m->m_mirrorOf->m_id) : "none",
+             availableModesForOutput(m, format), (NCMType::toString(m->m_cmType)), (m->m_sdrBrightness), (m->m_sdrSaturation), (m->m_sdrMinLuminance), (m->m_sdrMaxLuminance),
+             (!m->shouldUseSoftwareCursors()),
++            m->m_supersampleActive ? std::format("{} ({}x{} -> {}x{})", m->m_supersampleHw ? "hw-kms" : "gpu-2pass", sc<int>(m->m_pixelSize.x), sc<int>(m->m_pixelSize.y),
++                                                 sc<int>(m->m_physicalSize.x), sc<int>(m->m_physicalSize.y)) :
++                                     "none",
+             StringUtils::backendStr(m->m_output->getBackend()->type()),
+             yn(m->m_output->parsedEDID.hdrMetadata.has_value()),
+             yn(m->m_output->parsedEDID.chromaticityCoords.has_value()),
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index ed4ad72..8b25b88 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -964,7 +964,10 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+     m_vrrActive = m_output->state->state().adaptiveSync // disabled here, will be tested in CConfigManager::ensureVRR()
+         || m_createdByUser;                             // wayland backend doesn't allow for disabling adaptive_sync
+ 
+-    m_pixelSize = m_size;
++    m_pixelSize         = m_size;
++    m_physicalSize      = m_size;
++    m_supersampleActive = false;
++    m_supersampleHw     = false;
+ 
+     m_output->state->setMaxBpc(RULE->m_enable10bit ? 10 : 8);
+ 
+@@ -1043,6 +1046,34 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+         }
+     }
+ 
++    static auto PSUPERSAMPLE = CConfigValue<Config::INTEGER>("render:supersample_2x");
++    m_supersampleConfig      = *PSUPERSAMPLE;
++    if (*PSUPERSAMPLE != 0 && !isMirror() && m_scale > 1.01 && m_scale < 1.99 && m_output &&
++        m_output->getBackend()->type() == Aquamarine::eBackendType::AQ_BACKEND_DRM) {
++        const Vector2D logicalSz = (m_physicalSize / m_scale).round();
++        const Vector2D virtualPx = logicalSz * 2.0;
++        if (virtualPx.x > m_physicalSize.x && virtualPx.y > m_physicalSize.y && virtualPx.x <= 8192 && virtualPx.y <= 8192) {
++            m_supersampleActive = true;
++            m_pixelSize         = virtualPx;
++            m_scale             = 2.0;
++
++            if (*PSUPERSAMPLE == 1) {
++                m_supersampleHw = true;
++                if (m_state.test()) {
++                    LOG(Log::INFO, "Monitor {}: enabled hardware KMS plane 2x supersampling ({:X0} @ 2x -> {:X0})", m_name, m_pixelSize, m_physicalSize);
++                } else {
++                    LOG(Log::INFO, "Monitor {}: hardware KMS plane scaling rejected ({:X0} -> {:X0}), falling back to 2-pass DCP-like GPU scanout", m_name, m_pixelSize,
++                        m_physicalSize);
++                    m_supersampleHw = false;
++                    m_state.updateSwapchain();
++                }
++            } else {
++                m_supersampleHw = false;
++                LOG(Log::INFO, "Monitor {}: enabled GPU DCP-like 2x supersampling ({:X0} @ 2x -> {:X0})", m_name, m_pixelSize, m_physicalSize);
++            }
++        }
++    }
++
+     m_output->scheduleFrame();
+ 
+     if (!m_state.commit())
+@@ -1961,6 +1992,12 @@ uint16_t CMonitor::isDSBlocked(bool full) {
+     static auto PNONSHADER     = CConfigValue<Config::INTEGER>("render:non_shader_cm");
+     const auto  PWORKSPACE     = m_activeWorkspace;
+ 
++    if (m_supersampleActive && !m_supersampleHw) {
++        reasons |= DS_BLOCK_CANDIDATE;
++        if (!full)
++            return reasons;
++    }
++
+     // Fast reject for the hot render path; full=true callers still collect
+     // the remaining blockers for hyprctl/debug output below.
+     if (!canAttemptDirectScanoutFast()) {
+@@ -2257,6 +2294,9 @@ bool CMonitor::shouldUseSoftwareCursors() {
+     static auto PNOHW      = CConfigValue<Config::INTEGER>("cursor:no_hardware_cursors");
+     static auto PINVISIBLE = CConfigValue<Config::INTEGER>("cursor:invisible");
+ 
++    if (m_supersampleActive)
++        return true;
++
+     if (m_tearingState.activelyTearing)
+         return true;
+ 
+@@ -2648,8 +2688,13 @@ void CMonitorState::ensureBufferPresent() {
+         return;
+     }
+ 
++    const auto& MODE        = STATE.mode ? STATE.mode : STATE.customMode;
++    const auto  TARGET_SIZE = (m_owner->m_supersampleActive && m_owner->m_supersampleHw && m_owner->m_pixelSize.x > 0 && m_owner->m_pixelSize.y > 0) ?
++        m_owner->m_pixelSize :
++        (MODE ? MODE->pixelSize : Vector2D{});
++
+     if (STATE.buffer) {
+-        if (const auto params = STATE.buffer->dmabuf(); params.success && params.format == m_owner->m_drmFormat)
++        if (const auto params = STATE.buffer->dmabuf(); params.success && params.format == m_owner->m_drmFormat && (TARGET_SIZE == Vector2D{} || STATE.buffer->size == TARGET_SIZE))
+             return;
+     }
+ 
+@@ -2696,14 +2741,18 @@ bool CMonitorState::updateSwapchain() {
+         return true;
+     }
+ 
+-    if (OPTIONS.format == m_owner->m_drmFormat && OPTIONS.scanout && OPTIONS.length == 3 && OPTIONS.size == MODE->pixelSize)
++    const Vector2D TARGET_SIZE = (m_owner->m_supersampleActive && m_owner->m_supersampleHw && m_owner->m_pixelSize.x > 0 && m_owner->m_pixelSize.y > 0) ?
++        m_owner->m_pixelSize :
++        MODE->pixelSize;
++
++    if (OPTIONS.format == m_owner->m_drmFormat && OPTIONS.scanout && OPTIONS.length == 3 && OPTIONS.size == TARGET_SIZE)
+         return true;
+ 
+     auto options    = OPTIONS;
+     options.format  = m_owner->m_drmFormat;
+     options.scanout = true;
+     options.length  = 3;
+-    options.size    = MODE->pixelSize;
++    options.size    = TARGET_SIZE;
+     return m_owner->m_output->swapchain->reconfigure(options);
+ }
+ void CMonitorState::applyModeWithSwapchain(const SP<Aquamarine::SOutputMode>& mode) {
+diff --git a/src/output/Monitor.hpp b/src/output/Monitor.hpp
+index c37e48c..8f11e1b 100644
+--- a/src/output/Monitor.hpp
++++ b/src/output/Monitor.hpp
+@@ -424,5 +424,11 @@ namespace Monitor {
+         float m_minLuminance      = -1.0f;
+         int   m_maxLuminance      = -1;
+         int   m_maxAvgLuminance   = -1;
++
++      public:
++        Vector2D m_physicalSize      = {};
++        bool     m_supersampleActive = false;
++        bool     m_supersampleHw     = false;
++        int      m_supersampleConfig = 0;
+     };
+ }
+diff --git a/src/output/MonitorResources.hpp b/src/output/MonitorResources.hpp
+index 9a63811..3e8c9de 100644
+--- a/src/output/MonitorResources.hpp
++++ b/src/output/MonitorResources.hpp
+@@ -58,6 +58,9 @@ namespace Monitor {
+         CWorkBufferPool                     m_sizedWorkBuffers;
+         SP<Render::CSceneResources>         m_sceneResources;
+ 
++      public:
++        SP<Render::IFramebuffer>            m_supersampleHorizFB;
++
+         friend class CMonitor;
+     };
+ }
+diff --git a/src/render/OpenGL.cpp b/src/render/OpenGL.cpp
+index 5d23d8e..7c9ba39 100644
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -904,15 +904,38 @@ void CHyprOpenGLImpl::end(CRenderContext& ctx) {
+                 }
+             }
+ 
+-            g_pHyprRenderer->bindFB(ctx, ctx.m_data.outFB);
+-            setViewport(0, 0, PMONITOR->m_pixelSize.x, PMONITOR->m_pixelSize.y);
+-            g_pHyprRenderer->setProjectionType(ctx, RPT_OUTPUT);
+-            ctx.m_data.transformDamage = true;
++            const bool USE_SUPERSAMPLE_GPU = PMONITOR->m_supersampleActive && !PMONITOR->m_supersampleHw && !ctx.m_gl.fakeFrame &&
++                PMONITOR->m_transform == WL_OUTPUT_TRANSFORM_NORMAL && ctx.m_data.mouseZoomFactor == 1.0f && finalTexture && ctx.m_data.outFB &&
++                finalTexture->m_size != ctx.m_data.outFB->m_size;
+ 
+-            if (NEEDS_CM && !finalCMComplete)
+-                renderTexture(ctx, finalTexture, finalBox, {.finalMonitorCM = true});
+-            else
+-                renderTexturePrimitive(ctx, finalTexture, finalBox);
++            const auto& MON_DESC           = ctx.m_data.pMonitor->m_imageDescription->value();
++            const auto& MAIN_DESC          = ctx.m_data.mainFB->imageDescription()->value();
++            const bool  CM_SIMPLE_LIN2SRGB = NEEDS_CM && !MON_DESC.icc.present && MON_DESC.transferFunction == CM_TRANSFER_FUNCTION_SRGB &&
++                MAIN_DESC.transferFunction == CM_TRANSFER_FUNCTION_EXT_LINEAR && MON_DESC.primaries == MAIN_DESC.primaries;
++
++            if (USE_SUPERSAMPLE_GPU && !WANTS_FINAL_SHADER && (!NEEDS_CM || CM_SIMPLE_LIN2SRGB) &&
++                renderSupersampleDownscale(ctx, finalTexture, ctx.m_data.outFB, ctx.m_data.finalDamage)) {
++                // 2-pass separable linear-light DCP-like downscale completed directly into outFB
++            } else {
++                g_pHyprRenderer->bindFB(ctx, ctx.m_data.outFB);
++                if (USE_SUPERSAMPLE_GPU) {
++                    setViewport(0, 0, ctx.m_data.outFB->m_size.x, ctx.m_data.outFB->m_size.y);
++                    if (finalTexture->m_size.x > 0) {
++                        ctx.m_data.damage.scale(ctx.m_data.outFB->m_size.x / finalTexture->m_size.x);
++                        ctx.m_data.damage.expand(2);
++                        ctx.m_data.damage.intersect(CBox{0, 0, ctx.m_data.outFB->m_size.x, ctx.m_data.outFB->m_size.y});
++                    }
++                } else {
++                    setViewport(0, 0, PMONITOR->m_pixelSize.x, PMONITOR->m_pixelSize.y);
++                }
++                g_pHyprRenderer->setProjectionType(ctx, RPT_OUTPUT);
++                ctx.m_data.transformDamage = true;
++
++                if (NEEDS_CM && !finalCMComplete)
++                    renderTexture(ctx, finalTexture, finalBox, {.finalMonitorCM = true});
++                else
++                    renderTexturePrimitive(ctx, finalTexture, finalBox);
++            }
+ 
+             for (size_t i = 0; i < postProcessCount; ++i)
+                 postProcessFBs[i]->setImageDescription(savedDescriptions[i]);
+@@ -2452,6 +2475,259 @@ void CHyprOpenGLImpl::renderOffToMain(CRenderContext& ctx, SP<IFramebuffer> off)
+     renderTexturePrimitive(ctx, off->getTexture(), monbox);
+ }
+ 
++bool CHyprOpenGLImpl::renderSupersampleDownscale(CRenderContext& ctx, SP<ITexture> srcTex, SP<IFramebuffer> outFB, const CRegion& srcDamage) {
++    if (!srcTex || !srcTex->ok() || !outFB || srcDamage.empty())
++        return false;
++
++    const auto PMONITOR = ctx.m_data.pMonitor;
++    if (!PMONITOR)
++        return false;
++
++    if (!m_supersampleGL.ready) {
++        if (m_supersampleGL.attempted)
++            return false;
++        m_supersampleGL.attempted = true;
++
++        static const char* kVert = R"(#version 300 es
++in vec2 pos;
++out vec2 v_uv;
++void main() {
++    gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
++    v_uv = pos;
++}
++)";
++        static const char* kFrag = R"(#version 300 es
++precision highp float;
++in vec2 v_uv;
++uniform sampler2D tex;
++uniform vec2  srcSize;
++uniform vec2  dstSize;
++uniform int   axis;   // 0 = horizontal, 1 = vertical
++uniform int   filterMode; // 0 = catmull (B=0,C=0.5), 1 = lanczos2, 2 = mitchell (B=1/3,C=1/3)
++uniform int   inLin;
++uniform int   outLin;
++layout(location = 0) out vec4 fragColor;
++
++const float PI = 3.14159265358979323846;
++
++float kernelWeight(float x, int mode) {
++    float ax = abs(x);
++    if (ax >= 2.0)
++        return 0.0;
++    if (mode == 1) { // Lanczos2 (k(0)=1.0, sharp DCP-like polyphase)
++        if (ax < 1e-5)
++            return 1.0;
++        float px = PI * ax;
++        return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));
++    }
++    float B = (mode == 2) ? (1.0 / 3.0) : 0.0;
++    float C = (mode == 2) ? (1.0 / 3.0) : 0.5;
++    if (ax < 1.0)
++        return (((12.0 - 9.0 * B - 6.0 * C) * ax + (-18.0 + 12.0 * B + 6.0 * C)) * ax * ax + (6.0 - 2.0 * B)) / 6.0;
++    return ((((-B - 6.0 * C) * ax + (6.0 * B + 30.0 * C)) * ax + (-12.0 * B - 48.0 * C)) * ax + (8.0 * B + 24.0 * C)) / 6.0;
++}
++
++vec3 srgbToLinear(vec3 c) {
++    vec3 lo = c / 12.92;
++    vec3 hi = pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
++    return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
++}
++
++vec3 linearToSrgb(vec3 c) {
++    c = clamp(c, 0.0, 1.0);
++    vec3 lo = c * 12.92;
++    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
++    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
++}
++
++void main() {
++    float scale    = (axis == 0) ? (srcSize.x / dstSize.x) : (srcSize.y / dstSize.y);
++    float invScale = 1.0 / scale;
++    float coord    = (axis == 0) ? (v_uv.x * srcSize.x - 0.5) : (v_uv.y * srcSize.y - 0.5);
++    int   base     = int(floor(coord));
++    int   maxIdx   = int((axis == 0) ? srcSize.x : srcSize.y) - 1;
++    int   otherIdx = clamp(int(floor((axis == 0) ? (v_uv.y * srcSize.y) : (v_uv.x * srcSize.x))), 0, int((axis == 0) ? srcSize.y : srcSize.x) - 1);
++    int   rad      = clamp(int(ceil(2.0 * scale)), 2, 4);
++
++    vec3  acc  = vec3(0.0);
++    float wSum = 0.0;
++    for (int i = -(rad - 1); i <= rad; ++i) {
++        int   si = base + i;
++        float w  = kernelWeight((float(si) - coord) * invScale, filterMode);
++        if (w == 0.0)
++            continue;
++        int   ci = clamp(si, 0, maxIdx);
++        ivec2 tc = (axis == 0) ? ivec2(ci, otherIdx) : ivec2(otherIdx, ci);
++        vec3  s  = texelFetch(tex, tc, 0).rgb;
++        if (inLin == 0)
++            s = srgbToLinear(s);
++        acc  += s * w;
++        wSum += w;
++    }
++    vec3 lin = (abs(wSum) > 1e-6) ? (acc / wSum) : vec3(0.0);
++    vec3 outRgb = (outLin == 1) ? lin : linearToSrgb(lin);
++    fragColor = vec4(outRgb, 1.0);
++}
++)";
++        auto compileStage = [](GLenum type, const char* src) -> GLuint {
++            GLuint s = glCreateShader(type);
++            glShaderSource(s, 1, &src, nullptr);
++            glCompileShader(s);
++            GLint ok = 0;
++            glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++            if (!ok) {
++                char buf[512] = {};
++                glGetShaderInfoLog(s, sizeof(buf) - 1, nullptr, buf);
++                LOG(Log::ERR, "[supersample] shader compile error: {}", buf);
++                glDeleteShader(s);
++                return 0;
++            }
++            return s;
++        };
++
++        GLuint vs = compileStage(GL_VERTEX_SHADER, kVert);
++        GLuint fs = compileStage(GL_FRAGMENT_SHADER, kFrag);
++        if (!vs || !fs) {
++            if (vs)
++                glDeleteShader(vs);
++            if (fs)
++                glDeleteShader(fs);
++            return false;
++        }
++        GLuint prog = glCreateProgram();
++        glAttachShader(prog, vs);
++        glAttachShader(prog, fs);
++        glBindAttribLocation(prog, 0, "pos");
++        glLinkProgram(prog);
++        glDeleteShader(vs);
++        glDeleteShader(fs);
++        GLint ok = 0;
++        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
++        if (!ok) {
++            glDeleteProgram(prog);
++            return false;
++        }
++
++        static const float quadVerts[8] = {0.f, 0.f, 0.f, 1.f, 1.f, 0.f, 1.f, 1.f};
++        glGenVertexArrays(1, &m_supersampleGL.vao);
++        glGenBuffers(1, &m_supersampleGL.vbo);
++        glBindVertexArray(m_supersampleGL.vao);
++        glBindBuffer(GL_ARRAY_BUFFER, m_supersampleGL.vbo);
++        glBufferData(GL_ARRAY_BUFFER, sizeof(quadVerts), quadVerts, GL_STATIC_DRAW);
++        glEnableVertexAttribArray(0);
++        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
++        glBindVertexArray(0);
++        glBindBuffer(GL_ARRAY_BUFFER, 0);
++
++        m_supersampleGL.prog     = prog;
++        m_supersampleGL.uTex     = glGetUniformLocation(prog, "tex");
++        m_supersampleGL.uSrcSize = glGetUniformLocation(prog, "srcSize");
++        m_supersampleGL.uDstSize = glGetUniformLocation(prog, "dstSize");
++        m_supersampleGL.uAxis    = glGetUniformLocation(prog, "axis");
++        m_supersampleGL.uFilter  = glGetUniformLocation(prog, "filterMode");
++        m_supersampleGL.uInLin   = glGetUniformLocation(prog, "inLin");
++        m_supersampleGL.uOutLin  = glGetUniformLocation(prog, "outLin");
++        m_supersampleGL.ready    = true;
++    }
++
++    const int srcW = sc<int>(srcTex->m_size.x);
++    const int srcH = sc<int>(srcTex->m_size.y);
++    const int dstW = sc<int>(outFB->m_size.x);
++    const int dstH = sc<int>(outFB->m_size.y);
++    if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0)
++        return false;
++
++    auto res = PMONITOR->resources();
++    if (!res->m_supersampleHorizFB)
++        res->m_supersampleHorizFB = g_pHyprRenderer->createFB("supersample horiz");
++    auto& horizFB = res->m_supersampleHorizFB;
++    if (!horizFB->isAllocated() || sc<int>(horizFB->m_size.x) != dstW || sc<int>(horizFB->m_size.y) != srcH) {
++        if (!horizFB->alloc(dstW, srcH, DRM_FORMAT_ABGR16161616F)) {
++            if (!horizFB->alloc(dstW, srcH, PMONITOR->m_drmFormat))
++                return false;
++        }
++    }
++
++    static auto PFILTER    = CConfigValue<Config::INTEGER>("render:supersample_filter");
++    const int   filterMode = std::clamp(sc<int>(*PFILTER), 0, 2);
++    const auto  srcTF      = srcTex->m_imageDescription ? srcTex->m_imageDescription->value().transferFunction : CM_TRANSFER_FUNCTION_SRGB;
++    const int   srcIsLin   = (srcTF == CM_TRANSFER_FUNCTION_EXT_LINEAR) ? 1 : 0;
++    const int   horizIsLin = (horizFB->m_drmFormat == DRM_FORMAT_ABGR16161616F) ? 1 : 0;
++
++    const double sx = sc<double>(dstW) / sc<double>(srcW);
++    const double sy = sc<double>(dstH) / sc<double>(srcH);
++
++    glUseProgram(m_supersampleGL.prog);
++    m_currentProgram = m_supersampleGL.prog;
++    glBindVertexArray(m_supersampleGL.vao);
++    glActiveTexture(GL_TEXTURE0);
++    glUniform1i(m_supersampleGL.uTex, 0);
++    glUniform1i(m_supersampleGL.uFilter, filterMode);
++    setCapStatus(GL_SCISSOR_TEST, true);
++
++    // Pass 1: Horizontal (srcW x srcH -> dstW x srcH)
++    g_pHyprRenderer->bindFB(ctx, horizFB);
++    setViewport(0, 0, dstW, srcH);
++    srcTex->bind();
++    srcTex->setTexParameter(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    srcTex->setTexParameter(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    srcTex->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    srcTex->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++
++    glUniform2f(m_supersampleGL.uSrcSize, sc<float>(srcW), sc<float>(srcH));
++    glUniform2f(m_supersampleGL.uDstSize, sc<float>(dstW), sc<float>(srcH));
++    glUniform1i(m_supersampleGL.uAxis, 0);
++    glUniform1i(m_supersampleGL.uInLin, srcIsLin);
++    glUniform1i(m_supersampleGL.uOutLin, horizIsLin);
++
++    srcDamage.forEachRect([&](const auto& RECT) {
++        const int x0 = std::clamp(sc<int>(std::floor(RECT.x1 * sx)) - 4, 0, dstW);
++        const int x1 = std::clamp(sc<int>(std::ceil(RECT.x2 * sx)) + 4, 0, dstW);
++        const int y0 = std::clamp(sc<int>(RECT.y1) - 14, 0, srcH);
++        const int y1 = std::clamp(sc<int>(RECT.y2) + 14, 0, srcH);
++        if (x1 > x0 && y1 > y0) {
++            scissor(ctx, CBox{sc<double>(x0), sc<double>(y0), sc<double>(x1 - x0), sc<double>(y1 - y0)}, false);
++            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        }
++    });
++    srcTex->unbind();
++
++    // Pass 2: Vertical (dstW x srcH -> dstW x dstH)
++    g_pHyprRenderer->bindFB(ctx, outFB);
++    setViewport(0, 0, dstW, dstH);
++    auto horizTex = horizFB->getTexture();
++    horizTex->bind();
++    horizTex->setTexParameter(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    horizTex->setTexParameter(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    horizTex->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    horizTex->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++
++    glUniform2f(m_supersampleGL.uSrcSize, sc<float>(dstW), sc<float>(srcH));
++    glUniform2f(m_supersampleGL.uDstSize, sc<float>(dstW), sc<float>(dstH));
++    glUniform1i(m_supersampleGL.uAxis, 1);
++    glUniform1i(m_supersampleGL.uInLin, horizIsLin);
++    glUniform1i(m_supersampleGL.uOutLin, 0);
++
++    srcDamage.forEachRect([&](const auto& RECT) {
++        const int x0 = std::clamp(sc<int>(std::floor(RECT.x1 * sx)) - 4, 0, dstW);
++        const int x1 = std::clamp(sc<int>(std::ceil(RECT.x2 * sx)) + 4, 0, dstW);
++        const int y0 = std::clamp(sc<int>(std::floor(RECT.y1 * sy)) - 4, 0, dstH);
++        const int y1 = std::clamp(sc<int>(std::ceil(RECT.y2 * sy)) + 4, 0, dstH);
++        if (x1 > x0 && y1 > y0) {
++            scissor(ctx, CBox{sc<double>(x0), sc<double>(y0), sc<double>(x1 - x0), sc<double>(y1 - y0)}, false);
++            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        }
++    });
++    horizTex->unbind();
++
++    glBindVertexArray(0);
++    glUseProgram(0);
++    m_currentProgram = 0;
++    scissor(ctx, nullptr);
++    setViewport(0, 0, PMONITOR->m_pixelSize.x, PMONITOR->m_pixelSize.y);
++    return true;
++}
++
+ void CHyprOpenGLImpl::setViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+     if (m_lastViewport.x == x && m_lastViewport.y == y && m_lastViewport.width == width && m_lastViewport.height == height)
+         return;
+diff --git a/src/render/OpenGL.hpp b/src/render/OpenGL.hpp
+index ffaa353..e67f333 100644
+--- a/src/render/OpenGL.hpp
++++ b/src/render/OpenGL.hpp
+@@ -361,6 +361,22 @@ namespace Render::GL {
+         WP<CShader> renderToFBInternal(CRenderContext& ctx, SP<ITexture> tex, const STextureRenderData& data, eTextureType texType, const CBox& newBox);
+         void        renderTextureInternal(CRenderContext& ctx, SP<ITexture>, const CBox&, const STextureRenderData& data);
+         void        renderTextureWithBlurInternal(CRenderContext& ctx, SP<ITexture>, const CBox&, const STextureRenderData& data);
++        bool        renderSupersampleDownscale(CRenderContext& ctx, SP<ITexture> srcTex, SP<IFramebuffer> outFB, const CRegion& srcDamage);
++
++        struct SSupersampleGL {
++            bool   attempted = false;
++            bool   ready     = false;
++            GLuint prog      = 0;
++            GLuint vao       = 0;
++            GLuint vbo       = 0;
++            GLint  uTex      = -1;
++            GLint  uSrcSize  = -1;
++            GLint  uDstSize  = -1;
++            GLint  uAxis     = -1;
++            GLint  uFilter   = -1;
++            GLint  uInLin    = -1;
++            GLint  uOutLin   = -1;
++        } m_supersampleGL;
+ 
+         friend class IHyprRenderer;
+         friend class CFramebufferBindingGuard;
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 7dcf0b2..a6707cb 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -2500,7 +2500,14 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+ 
+     Event::bus()->m_events.render.stage.emit({RENDER_POST, pMonitor, std::nullopt});
+ 
+-    pMonitor->m_output->state->addDamage(frameDamage);
++    if (pMonitor->m_supersampleActive && !pMonitor->m_supersampleHw && !frameDamage.empty() && pMonitor->m_pixelSize.x > 0 && pMonitor->m_physicalSize.x > 0) {
++        CRegion outDamage = frameDamage;
++        outDamage.scale(pMonitor->m_physicalSize.x / pMonitor->m_pixelSize.x);
++        outDamage.expand(6);
++        outDamage.intersect(CBox{0, 0, pMonitor->m_physicalSize.x, pMonitor->m_physicalSize.y});
++        pMonitor->m_output->state->addDamage(outDamage);
++    } else
++        pMonitor->m_output->state->addDamage(frameDamage);
+     bool submitted = true;
+     if (commit)
+         submitted = commitPendingAndDoExplicitSync(pMonitor, std::move(damageTransaction), renderResult.finalDamage);
+diff --git a/src/render/pass/Pass.cpp b/src/render/pass/Pass.cpp
+index 913be94..573947e 100644
+--- a/src/render/pass/Pass.cpp
++++ b/src/render/pass/Pass.cpp
+@@ -202,8 +202,10 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+ 
+     // precompute the expanded live blur region for simplify() to use
+     CRegion liveBlurRegion;
++    CRegion origBlurRegion;
+     if (willBlur && !*PDEBUGPASS) {
+         blurRegion.scale(pMonitor->m_scale);
++        origBlurRegion = blurRegion.copy();
+ 
+         // save a copy for simplify's occlusion test before we mutate for damage expansion
+         liveBlurRegion = blurRegion.copy();
+@@ -223,6 +225,22 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+     } else
+         ctx.m_data.finalDamage = m_damage;
+ 
++    if (pMonitor && pMonitor->m_supersampleActive && !pMonitor->m_supersampleHw && ctx.m_mode == RENDER_MODE_NORMAL && !ctx.m_data.finalDamage.empty()) {
++        // Keep finalDamage as the exact changed region in virtual pixels, and expand
++        // render damage (m_damage) by 16 src px AFTER finalDamage is finalized so mainFB
++        // always has valid neighbor taps for the 2-pass separable downscaler without
++        // reading cleared/invalidated black pixels outside the rendered region.
++        const CBox monBounds = {0, 0, pMonitor->m_transformedSize.x, pMonitor->m_transformedSize.y};
++        ctx.m_data.finalDamage.intersect(monBounds);
++        CRegion ssRenderDamage = ctx.m_data.finalDamage.copy().expand(16);
++        if (willBlur && !*PDEBUGPASS) {
++            CRegion ssBlur = origBlurRegion.copy().intersect(ssRenderDamage);
++            g_pHyprRenderer->expandBlurDamage(ssBlur, 1.5F);
++            ssRenderDamage.add(ssBlur);
++        }
++        m_damage.add(ssRenderDamage).intersect(monBounds);
++    }
++
+     if (ctx.m_data.noSimplify || willDisableSimplification) {
+         for (auto& el : m_passElements) {
+             el.elementDamage = m_damage;
