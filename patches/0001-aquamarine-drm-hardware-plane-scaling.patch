@@ -12,7 +12,7 @@ index 735f95d..9d06dfa 100644
  
          void         rollback(SDRMConnectorCommitData& data);
 diff --git i/src/backend/drm/impl/Atomic.cpp w/src/backend/drm/impl/Atomic.cpp
-index e47781b..b833b3c 100644
+index e47781b..4049a8f 100644
 --- i/src/backend/drm/impl/Atomic.cpp
 +++ w/src/backend/drm/impl/Atomic.cpp
 @@ -121,7 +121,7 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self) {
@@ -50,25 +50,32 @@ index e47781b..b833b3c 100644
      add(plane->id, plane->props.values.fb_id, fb->id);
      add(plane->id, plane->props.values.crtc_id, crtc);
  
-@@ -320,7 +322,8 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+@@ -320,7 +322,11 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
          if (connector->crtc->props.values.vrr_enabled)
              add(connector->crtc->id, connector->crtc->props.values.vrr_enabled, (uint64_t)STATE.adaptiveSync);
  
 -        planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange);
-+        const Hyprutils::Math::Vector2D crtcSize = {data.modeInfo.hdisplay, data.modeInfo.vdisplay};
++        const auto&                     MODE     = STATE.mode ? STATE.mode : STATE.customMode;
++        const Hyprutils::Math::Vector2D crtcSize = (data.modeInfo.hdisplay > 0 && data.modeInfo.vdisplay > 0)
++            ? Hyprutils::Math::Vector2D{data.modeInfo.hdisplay, data.modeInfo.vdisplay}
++            : (MODE ? MODE->pixelSize : Hyprutils::Math::Vector2D{});
 +        planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange, crtcSize);
  
          if (connector->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && STATE.explicitInFence >= 0)
              add(connector->crtc->primary->id, connector->crtc->primary->props.values.in_fence_fd, STATE.explicitInFence);
-@@ -611,8 +614,9 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
+@@ -611,9 +617,12 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
          if (data.damage.empty())
              data.atomic.fbDamage = 0;
          else {
 -            TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to pixel size {}", MODE->pixelSize)));
 -            std::vector<pixman_box32_t> rects = data.damage.copy().intersect(CBox{{}, MODE->pixelSize}).getRects();
-+            const auto DAMAGE_EXTENT = data.mainFB ? data.mainFB->buffer->size : MODE->pixelSize;
+-            if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects.data(), sizeof(pixman_box32_t) * rects.size(), &data.atomic.fbDamage)) {
++            const auto DAMAGE_EXTENT = (data.mainFB && data.mainFB->buffer) ? data.mainFB->buffer->size : MODE->pixelSize;
 +            TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to fb size {}", DAMAGE_EXTENT)));
 +            std::vector<pixman_box32_t> rects = data.damage.copy().intersect(CBox{{}, DAMAGE_EXTENT}).getRects();
-             if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects.data(), sizeof(pixman_box32_t) * rects.size(), &data.atomic.fbDamage)) {
++            if (rects.empty())
++                data.atomic.fbDamage = 0;
++            else if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects.data(), sizeof(pixman_box32_t) * rects.size(), &data.atomic.fbDamage)) {
                  connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a damage blob");
                  return false;
+             }
