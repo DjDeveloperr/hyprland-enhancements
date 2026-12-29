@@ -28,6 +28,11 @@ render {
     # GPU 2-pass reconstruction filter: 0 = catmull (B=0, C=0.5), 1 = lanczos2, 2 = mitchell (B=1/3, C=1/3)
     supersample_filter = 0
 }
+
+gestures {
+    # true = velocity-adaptive per-vblank smoothing (default), false = instant 1:1 tracking
+    trackpad_smoothing = true
+}
 ```
 
 Inspect active supersampling status with `hyprctl monitors`, which reports e.g.:
