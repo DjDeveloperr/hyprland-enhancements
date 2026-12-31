@@ -25,6 +25,19 @@ index 321c074..9fbc91c 100644
                  for (auto const& w : Desktop::windowState()->windows()) {
                      if (!validMapped(w) || w->m_workspace != owner.workspace || (w->m_state & Desktop::View::WINDOW_STATE_PINNED))
                          continue;
+diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
+index deabc8a..972aad9 100644
+--- a/src/config/values/ConfigValues.cpp
++++ b/src/config/values/ConfigValues.cpp
+@@ -498,6 +498,8 @@ std::vector<SP<IValue>> Values::getConfigValues() {
+         MS<Int>("gestures:close_max_timeout", "Timeout for closing windows with the close gesture, in ms.", 1000, {.min = 10, .max = 2000}),
+         MS<Bool>("gestures:scrolling:move_snap_to_grid", "When releasing the scroll move gesture, whether it shoud try to snap to the grid.", true),
+         MS<Bool>("gestures:scrolling:move_snap_cursor", "When releasing the scroll move gesture, whether it shoud snap the cursor to the newly focused window.", true),
++        MS<Bool>("gestures:trackpad_smoothing",
++                 "Smooth trackpad gesture drags with a velocity-adaptive per-vblank exponential filter (disable for instant 1:1 tracking on high-polling trackpads).", true),
+         /*
+          * group:
+          */
 diff --git a/src/layout/algorithm/tiled/scrolling/ScrollTapeController.cpp b/src/layout/algorithm/tiled/scrolling/ScrollTapeController.cpp
 index 36ca95c..0a2be27 100644
 --- a/src/layout/algorithm/tiled/scrolling/ScrollTapeController.cpp
@@ -196,7 +209,7 @@ index f987135..81684ef 100644
      m_window->setBox(wb);
  
 diff --git a/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp b/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp
-index b1960c8..6b5a535 100644
+index b1960c8..1b3ffec 100644
 --- a/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp
 +++ b/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp
 @@ -1,6 +1,7 @@
@@ -367,7 +380,7 @@ index b1960c8..6b5a535 100644
  
      const auto FSWINDOW         = Fullscreen::controller()->getFullscreenWindow(PWORKSPACE);
      const auto INTERNAL_FS_MODE = FSWINDOW ? Fullscreen::controller()->getFullscreenModes(FSWINDOW).internal : Fullscreen::FSMODE_NONE;
-@@ -211,6 +298,173 @@ bool CUnifiedWorkspaceSwipeGesture::begin(PHLMONITOR monitor) {
+@@ -211,6 +298,174 @@ bool CUnifiedWorkspaceSwipeGesture::begin(PHLMONITOR monitor) {
      return true;
  }
  
@@ -386,8 +399,9 @@ index b1960c8..6b5a535 100644
 +    m_lastRenderTime    = NOW;
 +    m_hasLastRenderTime = true;
 +
-+    const double err = m_delta - m_displayedDelta;
-+    if (std::abs(err) <= WORKSPACE_SWIPE_SETTLE_DELTA) {
++    static auto  PSMOOTH = CConfigValue<Config::BOOL>("gestures:trackpad_smoothing");
++    const double err     = m_delta - m_displayedDelta;
++    if (!*PSMOOTH || std::abs(err) <= WORKSPACE_SWIPE_SETTLE_DELTA) {
 +        if (m_displayedDelta != m_delta) {
 +            m_displayedDelta = m_delta;
 +            applyVisualDelta(m_displayedDelta);
@@ -541,7 +555,7 @@ index b1960c8..6b5a535 100644
  void CUnifiedWorkspaceSwipeGesture::update(double delta) {
      if (!isGestureInProgress())
          return;
-@@ -225,127 +479,61 @@ void CUnifiedWorkspaceSwipeGesture::update(double delta) {
+@@ -225,127 +480,61 @@ void CUnifiedWorkspaceSwipeGesture::update(double delta) {
      static auto  PSWIPEDIRLOCKTHRESHOLD = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_direction_lock_threshold");
      static auto  PSWIPEFOREVER          = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_forever");
      static auto  PSWIPEUSER             = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_use_r");
@@ -708,7 +722,7 @@ index b1960c8..6b5a535 100644
                  m_sessionID = SESSION;
          }
      }
-@@ -363,6 +551,9 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
+@@ -363,6 +552,9 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
          return false;
      }
  
@@ -718,7 +732,7 @@ index b1960c8..6b5a535 100644
      const auto  SESSION      = m_sessionID;
      const auto  ORIGIN       = m_workspaceBegin;
      const auto  MONITOR      = m_monitor.lock();
-@@ -377,63 +568,110 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
+@@ -377,63 +569,110 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
      const auto  ANIMSTYLE     = m_workspaceBegin->m_renderOffset->getStyle();
      const bool  VERTANIMS     = ANIMSTYLE == "slidevert" || ANIMSTYLE.starts_with("slidefadevert");
  
@@ -862,7 +876,7 @@ index b1960c8..6b5a535 100644
  
          if (!PWORKSPACEL) {
              PWORKSPACEL = State::Workspace::state()->create(workspaceLeft, MONITOR);
-@@ -466,12 +704,23 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
+@@ -466,12 +705,23 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
              *m_workspaceBegin->m_renderOffset = Vector2D(XDISTANCE, 0.0);
          m_workspaceBegin->m_alpha->setValueAndWarp(1.f);
  
@@ -888,7 +902,7 @@ index b1960c8..6b5a535 100644
  
          if (!PWORKSPACER) {
              PWORKSPACER = State::Workspace::state()->create(workspaceRight, MONITOR);
-@@ -504,14 +753,19 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
+@@ -504,14 +754,19 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
              *m_workspaceBegin->m_renderOffset = Vector2D(-XDISTANCE, 0.0);
          m_workspaceBegin->m_alpha->setValueAndWarp(1.f);
  
@@ -979,7 +993,7 @@ index ed8bea0..0a7a476 100644
          CHyprSignalListener monitorDisconnect;
          CHyprSignalListener monitorDestroy;
 diff --git a/src/managers/input/trackpad/gestures/ScrollMoveGesture.cpp b/src/managers/input/trackpad/gestures/ScrollMoveGesture.cpp
-index 77aeeef..10e86ea 100644
+index 77aeeef..44e1f0c 100644
 --- a/src/managers/input/trackpad/gestures/ScrollMoveGesture.cpp
 +++ b/src/managers/input/trackpad/gestures/ScrollMoveGesture.cpp
 @@ -9,14 +9,43 @@
@@ -1027,7 +1041,7 @@ index 77aeeef..10e86ea 100644
  
  static Layout::Tiled::CScrollingAlgorithm* currentScrollingLayout() {
      const auto PMONITOR = Desktop::focusState()->monitor();
-@@ -58,9 +87,73 @@ void CScrollMoveTrackpadGesture::begin(const ITrackpadGesture::STrackpadGestureB
+@@ -58,9 +87,74 @@ void CScrollMoveTrackpadGesture::begin(const ITrackpadGesture::STrackpadGestureB
      m_hasLastUpdate      = false;
      m_lastUpdateTimeMs   = 0;
      m_velocity           = 0.0;
@@ -1073,8 +1087,9 @@ index 77aeeef..10e86ea 100644
 +    m_lastRenderTime    = NOW;
 +    m_hasLastRenderTime = true;
 +
-+    const double errPx = (m_targetOffset - m_displayedOffset) * PRIMARY;
-+    if (std::abs(errPx) <= SCROLL_GESTURE_SETTLE_PX) {
++    static auto  PSMOOTH = CConfigValue<Config::BOOL>("gestures:trackpad_smoothing");
++    const double errPx   = (m_targetOffset - m_displayedOffset) * PRIMARY;
++    if (!*PSMOOTH || std::abs(errPx) <= SCROLL_GESTURE_SETTLE_PX) {
 +        if (m_displayedOffset != m_targetOffset) {
 +            m_displayedOffset = m_targetOffset;
 +            SCROLLING->setTapeOffset(m_displayedOffset * PRIMARY, true, true);
@@ -1103,7 +1118,7 @@ index 77aeeef..10e86ea 100644
  }
  
  void CScrollMoveTrackpadGesture::update(const ITrackpadGesture::STrackpadGestureUpdate& e) {
-@@ -80,31 +173,44 @@ void CScrollMoveTrackpadGesture::update(const ITrackpadGesture::STrackpadGesture
+@@ -80,31 +174,44 @@ void CScrollMoveTrackpadGesture::update(const ITrackpadGesture::STrackpadGesture
      const double NORMALIZED_DELTA        = DELTA / PRIMARY;
      const double NORMALIZED_OFFSET_DELTA = -NORMALIZED_DELTA;
  
@@ -1158,7 +1173,7 @@ index 77aeeef..10e86ea 100644
      if (!m_wasScrollingLayout || !SCROLLING) {
          m_wasScrollingLayout = false;
          m_hasLastUpdate      = false;
-@@ -112,22 +218,43 @@ void CScrollMoveTrackpadGesture::end(const ITrackpadGesture::STrackpadGestureEnd
+@@ -112,22 +219,43 @@ void CScrollMoveTrackpadGesture::end(const ITrackpadGesture::STrackpadGestureEnd
          return;
      }
  
